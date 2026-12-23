@@ -4,6 +4,7 @@ import getpass
 import json
 import os
 import sys
+import threading
 import tkinter as tk
 from tkinter import filedialog, messagebox, ttk
 from pathlib import Path
@@ -19,7 +20,7 @@ SALT_SIZE = 16
 NONCE_SIZE = 12
 KEY_SIZE = 32
 PBKDF2_ITERATIONS = 600_000
-LOG_FILE = Path("security_log.txt")
+LOG_FILE = Path.home() / ".securevault_log.txt"
 
 
 def derive_key(password, salt):
@@ -63,6 +64,9 @@ def decrypt_bytes(package_bytes, password, associated_data=b"securevault-v1"):
 
 
 def validate_package(package):
+    if not isinstance(package, dict):
+        raise ValueError("Invalid encrypted package.")
+
     required_fields = {
         "version",
         "algorithm",
@@ -84,6 +88,8 @@ def validate_package(package):
         raise ValueError("Unsupported key derivation function.")
     if package["iterations"] != PBKDF2_ITERATIONS:
         raise ValueError("Unsupported PBKDF2 iteration count.")
+    if not all(isinstance(package[field], str) for field in ("salt", "nonce", "ciphertext")):
+        raise ValueError("Invalid encrypted package.")
 
 
 def read_password(confirm=False):
@@ -106,6 +112,7 @@ def encrypt_message():
 
     print("\n--- Encrypted Message ---")
     print(base64.b64encode(encrypted).decode("ascii"))
+    write_security_log("message-encrypt", "Encrypted a text message")
 
 
 def decrypt_message():
@@ -117,8 +124,10 @@ def decrypt_message():
         plaintext = decrypt_bytes(package, password)
         print("\n--- Decrypted Message ---")
         print(plaintext.decode("utf-8"))
+        write_security_log("message-decrypt", "Decrypted a text message")
     except (InvalidTag, ValueError, json.JSONDecodeError, UnicodeDecodeError):
         print("Decryption failed. The password is wrong or the message was modified.")
+        write_security_log("message-decrypt-failed", "Wrong password or modified encrypted message")
 
 
 def encrypt_file():
@@ -130,10 +139,18 @@ def encrypt_file():
     destination_input = input(f"Output file [{source.name}.enc]: ").strip()
     destination = Path(destination_input).expanduser() if destination_input else source.with_name(source.name + ".enc")
 
+    if is_same_file(source, destination):
+        print("Output file must be different from the input file.")
+        return
+    if not confirm_overwrite_cli(destination):
+        print("Cancelled.")
+        return
+
     password = read_password(confirm=True)
     encrypted = encrypt_bytes(source.read_bytes(), password, associated_data=source.name.encode("utf-8"))
     destination.write_bytes(encrypted)
     print(f"Encrypted file written to: {destination}")
+    write_security_log("file-encrypt", f"Encrypted {source} to {destination}")
 
 
 def decrypt_file():
@@ -153,13 +170,22 @@ def decrypt_file():
         print("Original filename is required for authenticated decryption.")
         return
 
+    if is_same_file(source, destination):
+        print("Output file must be different from the input file.")
+        return
+    if not confirm_overwrite_cli(destination):
+        print("Cancelled.")
+        return
+
     password = read_password()
     try:
         decrypted = decrypt_bytes(source.read_bytes(), password, associated_data=original_name.encode("utf-8"))
         destination.write_bytes(decrypted)
         print(f"Decrypted file written to: {destination}")
+        write_security_log("file-decrypt", f"Decrypted {source} to {destination}")
     except (InvalidTag, ValueError, json.JSONDecodeError, UnicodeDecodeError):
         print("Decryption failed. The password, original filename, or encrypted file is wrong.")
+        write_security_log("file-decrypt-failed", "Wrong password, filename, or modified file")
 
 
 def audit_package_details(package_bytes):
@@ -183,9 +209,21 @@ def audit_package_details(package_bytes):
 
 def write_security_log(event, detail):
     timestamp = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
-    LOG_FILE.write_text("", encoding="utf-8") if not LOG_FILE.exists() else None
-    with LOG_FILE.open("a", encoding="utf-8") as log:
-        log.write(f"[{timestamp}] {event}: {detail}\n")
+    try:
+        with LOG_FILE.open("a", encoding="utf-8") as log:
+            log.write(f"[{timestamp}] {event}: {detail}\n")
+    except OSError:
+        pass  # A logging problem must never interrupt encryption or decryption.
+
+
+def is_same_file(source, destination):
+    return destination.exists() and source.samefile(destination)
+
+
+def confirm_overwrite_cli(destination):
+    if not destination.exists():
+        return True
+    return input(f"Overwrite {destination}? [y/N]: ").strip().lower() == "y"
 
 
 def password_strength(password):
@@ -222,8 +260,10 @@ def audit_encrypted_package():
         print("\n--- Security Audit ---")
         for label, value in details.items():
             print(f"{label}: {value}")
+        write_security_log("audit", "Audited encrypted package")
     except (OSError, ValueError, json.JSONDecodeError, UnicodeDecodeError):
         print("Audit failed. The input is not a valid SecureVault package.")
+        write_security_log("audit-failed", "Invalid encrypted package")
 
 
 def main():
@@ -254,8 +294,9 @@ def main():
             action()
         except EOFError:
             print("Input ended before the operation was complete.")
-        except ValueError as error:
+        except (OSError, ValueError) as error:
             print(error)
+            write_security_log("operation-failed", str(error))
     else:
         print("Invalid option.")
 
@@ -270,6 +311,7 @@ def print_usage():
 class SecureVaultGUI:
     def __init__(self, root):
         self.root = root
+        self.busy = False
         self.root.title("SecureVault")
         self.root.geometry("920x680")
         self.root.minsize(800, 580)
@@ -459,15 +501,47 @@ class SecureVaultGUI:
         except tk.TclError:
             messagebox.showerror("SecureVault", "Clipboard is empty.")
 
-    def start_task(self, value):
+    def run_task(self, work, on_success, on_error):
+        """Run slow work off the GUI thread. Only the GUI thread touches widgets."""
+        if self.busy:
+            messagebox.showinfo("SecureVault", "Please wait for the current task to finish.")
+            return
+        self.busy = True
         self.progress.start(12)
         self.root.configure(cursor="watch")
-        self.root.update_idletasks()
+        result = {}
 
-    def finish_task(self, value):
-        self.progress.stop()
-        self.root.configure(cursor="")
-        self.root.update_idletasks()
+        def worker():
+            try:
+                result["value"] = work()
+            except Exception as error:
+                result["error"] = error
+
+        thread = threading.Thread(target=worker)
+
+        def poll():
+            if thread.is_alive():
+                self.root.after(50, poll)
+                return
+            self.busy = False
+            self.progress.stop()
+            self.root.configure(cursor="")
+            if "error" in result:
+                on_error(result["error"])
+            else:
+                on_success(result["value"])
+
+        thread.start()
+        poll()
+
+    def show_failure(self, event, message):
+        self.log_event(event, message)
+        messagebox.showerror("SecureVault", message)
+
+    def confirm_destination(self, source, destination):
+        if is_same_file(source, destination):
+            raise ValueError("Output file must be different from the input file.")
+        return not destination.exists() or messagebox.askyesno("SecureVault", f"Overwrite {destination.name}?")
 
     def log_event(self, event, detail):
         write_security_log(event, detail)
@@ -484,32 +558,43 @@ class SecureVaultGUI:
 
     def gui_encrypt_message(self):
         try:
-            self.start_task("Encrypting message...")
             password = self.require_password(self.encrypt_password, self.encrypt_confirm)
-            encrypted = encrypt_bytes(self.get_text(self.encrypt_plain).encode("utf-8"), password)
+        except ValueError as error:
+            self.show_failure("message-encrypt-failed", str(error))
+            return
+        data = self.get_text(self.encrypt_plain).encode("utf-8")
+
+        def done(encrypted):
             self.set_text(self.encrypt_output, base64.b64encode(encrypted).decode("ascii"))
             self.log_event("message-encrypt", "Encrypted a text message")
-            self.finish_task("Message encrypted.")
             messagebox.showinfo("SecureVault", "Message encrypted.")
-        except ValueError as error:
-            self.finish_task("Message encryption failed.")
-            self.log_event("message-encrypt-failed", str(error))
-            messagebox.showerror("SecureVault", str(error))
+
+        self.run_task(
+            lambda: encrypt_bytes(data, password),
+            done,
+            lambda error: self.show_failure("message-encrypt-failed", str(error) or "Encryption failed."),
+        )
 
     def gui_decrypt_message(self):
         try:
-            self.start_task("Decrypting message...")
             password = self.require_password(self.decrypt_password)
-            package = base64.b64decode(self.get_text(self.decrypt_input).strip())
-            plaintext = decrypt_bytes(package, password).decode("utf-8")
+        except ValueError as error:
+            self.show_failure("message-decrypt-failed", str(error))
+            return
+        encoded = self.get_text(self.decrypt_input).strip()
+
+        def done(plaintext):
             self.set_text(self.decrypt_output, plaintext)
             self.log_event("message-decrypt", "Decrypted a text message")
-            self.finish_task("Message decrypted.")
             messagebox.showinfo("SecureVault", "Message decrypted.")
-        except (InvalidTag, ValueError, json.JSONDecodeError, UnicodeDecodeError):
-            self.finish_task("Message decryption failed.")
-            self.log_event("message-decrypt-failed", "Wrong password or modified encrypted message")
-            messagebox.showerror("SecureVault", "Decryption failed. The password is wrong or the message was modified.")
+
+        self.run_task(
+            lambda: decrypt_bytes(base64.b64decode(encoded), password).decode("utf-8"),
+            done,
+            lambda _error: self.show_failure(
+                "message-decrypt-failed", "Decryption failed. The password is wrong or the message was modified."
+            ),
+        )
 
     def clear_encrypt_message_fields(self):
         self.set_text(self.encrypt_plain, "")
@@ -525,13 +610,21 @@ class SecureVaultGUI:
     def save_encrypted_message(self):
         path = filedialog.asksaveasfilename(defaultextension=".securemsg", filetypes=[("Secure messages", "*.securemsg"), ("All files", "*.*")])
         if path:
-            Path(path).write_text(self.get_text(self.encrypt_output), encoding="utf-8")
+            try:
+                Path(path).write_text(self.get_text(self.encrypt_output), encoding="utf-8")
+            except OSError as error:
+                self.show_failure("message-save-failed", str(error))
+                return
             self.log_event("message-save", f"Saved encrypted message to {path}")
 
     def load_encrypted_message(self):
         path = filedialog.askopenfilename(filetypes=[("Secure messages", "*.securemsg"), ("All files", "*.*")])
         if path:
-            self.set_text(self.decrypt_input, Path(path).read_text(encoding="utf-8"))
+            try:
+                self.set_text(self.decrypt_input, Path(path).read_text(encoding="utf-8"))
+            except (OSError, UnicodeDecodeError) as error:
+                self.show_failure("message-load-failed", str(error))
+                return
             self.log_event("message-load", f"Loaded encrypted message from {path}")
 
     def choose_encrypt_file_source(self):
@@ -539,8 +632,8 @@ class SecureVaultGUI:
         if path:
             self.encrypt_file_source.delete(0, "end")
             self.encrypt_file_source.insert(0, path)
-            if not self.encrypt_file_destination.get():
-                self.encrypt_file_destination.insert(0, path + ".enc")
+            self.encrypt_file_destination.delete(0, "end")
+            self.encrypt_file_destination.insert(0, path + ".enc")
 
     def choose_encrypt_file_destination(self):
         path = filedialog.asksaveasfilename()
@@ -562,7 +655,6 @@ class SecureVaultGUI:
 
     def gui_encrypt_file(self):
         try:
-            self.start_task("Encrypting file...")
             source = Path(self.encrypt_file_source.get()).expanduser()
             destination_text = self.encrypt_file_destination.get().strip()
             if not source.is_file():
@@ -571,19 +663,24 @@ class SecureVaultGUI:
                 raise ValueError("Output file is required.")
             destination = Path(destination_text).expanduser()
             password = self.require_password(self.encrypt_file_password, self.encrypt_file_confirm)
+            if not self.confirm_destination(source, destination):
+                return
+        except (OSError, ValueError) as error:
+            self.show_failure("file-encrypt-failed", str(error))
+            return
+
+        def work():
             encrypted = encrypt_bytes(source.read_bytes(), password, associated_data=source.name.encode("utf-8"))
             destination.write_bytes(encrypted)
+
+        def done(_value):
             self.log_event("file-encrypt", f"Encrypted {source} to {destination}")
-            self.finish_task("File encrypted.")
             messagebox.showinfo("SecureVault", "File encrypted.")
-        except (OSError, ValueError) as error:
-            self.finish_task("File encryption failed.")
-            self.log_event("file-encrypt-failed", str(error))
-            messagebox.showerror("SecureVault", str(error))
+
+        self.run_task(work, done, lambda error: self.show_failure("file-encrypt-failed", str(error) or "Encryption failed."))
 
     def gui_decrypt_file(self):
         try:
-            self.start_task("Decrypting file...")
             source = Path(self.decrypt_file_source.get()).expanduser()
             destination_text = self.decrypt_file_destination.get().strip()
             original_name = self.decrypt_file_original_name.get().strip()
@@ -591,20 +688,29 @@ class SecureVaultGUI:
                 raise ValueError("Input file not found.")
             if not destination_text:
                 raise ValueError("Output file is required.")
-            destination = Path(destination_text).expanduser()
             if not original_name:
                 raise ValueError("Original filename is required.")
+            destination = Path(destination_text).expanduser()
             password = self.require_password(self.decrypt_file_password)
+            if not self.confirm_destination(source, destination):
+                return
+        except (OSError, ValueError) as error:
+            self.show_failure("file-decrypt-failed", str(error))
+            return
+
+        def work():
             decrypted = decrypt_bytes(source.read_bytes(), password, associated_data=original_name.encode("utf-8"))
             destination.write_bytes(decrypted)
+
+        def done(_value):
             self.log_event("file-decrypt", f"Decrypted {source} to {destination}")
-            self.finish_task("File decrypted.")
             messagebox.showinfo("SecureVault", "File decrypted.")
-        except (InvalidTag, OSError, ValueError, json.JSONDecodeError, UnicodeDecodeError) as error:
+
+        def failed(error):
             message = str(error) or "Decryption failed. The password, original filename, or encrypted file is wrong."
-            self.finish_task("File decryption failed.")
-            self.log_event("file-decrypt-failed", message)
-            messagebox.showerror("SecureVault", message)
+            self.show_failure("file-decrypt-failed", message)
+
+        self.run_task(work, done, failed)
 
     def choose_audit_file(self):
         path = filedialog.askopenfilename()
@@ -614,7 +720,6 @@ class SecureVaultGUI:
 
     def gui_audit(self):
         try:
-            self.start_task("Running audit...")
             path = self.audit_file.get().strip()
             if path:
                 package_bytes = Path(path).expanduser().read_bytes()
@@ -624,9 +729,7 @@ class SecureVaultGUI:
             output = "\n".join(f"{label}: {value}" for label, value in details.items())
             self.set_text(self.audit_output, output)
             self.log_event("audit", "Audited encrypted package")
-            self.finish_task("Audit complete.")
         except (OSError, ValueError, json.JSONDecodeError, UnicodeDecodeError):
-            self.finish_task("Audit failed.")
             self.log_event("audit-failed", "Invalid encrypted package")
             messagebox.showerror("SecureVault", "Audit failed. The input is not a valid SecureVault package.")
 
@@ -634,7 +737,10 @@ class SecureVaultGUI:
         if not hasattr(self, "log_output"):
             return
         if LOG_FILE.exists():
-            self.set_text(self.log_output, LOG_FILE.read_text(encoding="utf-8"))
+            try:
+                self.set_text(self.log_output, LOG_FILE.read_text(encoding="utf-8"))
+            except (OSError, UnicodeDecodeError):
+                self.set_text(self.log_output, "Could not read the security log.")
         else:
             self.set_text(self.log_output, "")
 

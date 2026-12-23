@@ -10,7 +10,8 @@ SecureVault is a small cybersecurity project that encrypts messages and files wi
 - Copy, paste, save, and load encrypted message text
 - Show/hide password controls and password strength meters
 - Progress/status feedback during encryption tasks
-- Security event log in `security_log.txt`
+- Security event log in `.securevault_log.txt` in your home folder
+- Confirmation before overwriting files
 - Detect wrong passwords and tampered ciphertext
 - Audit encrypted packages to show the algorithm, salt size, nonce size, and key derivation settings
 
@@ -46,7 +47,13 @@ SecureVault does not protect against:
 Install the required Python package:
 
 ```bash
-python3 -m pip install cryptography
+python3 -m pip install -r requirements.txt
+```
+
+## Run the tests
+
+```bash
+python3 -m unittest
 ```
 
 ## Run the GUI
