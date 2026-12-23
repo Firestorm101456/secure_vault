@@ -3,3 +3,4 @@ dist/
 __pycache__/
 *.pyc
 security_log.txt
+.DS_Store
